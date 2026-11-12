@@ -3,12 +3,15 @@ package com.accesspay.demo.ui
 import android.Manifest
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,6 +22,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -107,6 +111,7 @@ private fun AccessPayRoot(
 
     val enabled by controller.enabled.collectAsStateWithLifecycle()
     val consented by controller.consented.collectAsStateWithLifecycle()
+    val speaking by controller.speaking.collectAsStateWithLifecycle()
     val route by navigator.route.collectAsStateWithLifecycle()
     val balance by bank.balance.collectAsStateWithLifecycle()
     val transactions by bank.transactions.collectAsStateWithLifecycle()
@@ -118,6 +123,7 @@ private fun AccessPayRoot(
     var wakeWordEnabled by rememberSaveable { mutableStateOf(true) }
     var isForeground by remember { mutableStateOf(true) }
     var hasMicPermission by remember { mutableStateOf(controller.hasMicrophonePermission) }
+    var lastSheetClosedAtMs by remember { mutableLongStateOf(0L) }
     val entryFocusRequester = remember { FocusRequester() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -140,11 +146,16 @@ private fun AccessPayRoot(
         closedExplicitly = false
         showStopped = false
         tracker.clear()
+        controller.stopSpeaking()
+        // SDK enable() appends its own "AccessAI accessibility mode is on..." prompt,
+        // so pass only a concise contextual balance prefix to avoid repeating the greeting.
         controller.enable(
-            greeting = announce {
-                text("AccessAI is on. ")
-                balance?.let { text("Your balance is "); naira(it.balanceMinor); text(". ") }
-                text("What would you like to do?")
+            greeting = balance?.let {
+                announce {
+                    text("Balance ")
+                    naira(it.balanceMinor)
+                    text(".")
+                }
             },
         )
     }
@@ -175,19 +186,21 @@ private fun AccessPayRoot(
     val wakeListeningActive = isForeground && !sheetVisible && consented && hasMicPermission && wakeWordEnabled && controller.isVoiceAvailable
 
     val wakePhraseController = remember(context) {
-        WakePhraseController(context) {
-            if (!enabled) turnOn()
-        }
+        WakePhraseController(
+            context = context,
+            onWakeDetected = { if (!enabled && !showConsent) turnOn() },
+            onUnavailable = { wakeWordEnabled = false },
+        )
     }
 
     DisposableEffect(wakePhraseController) {
         onDispose { wakePhraseController.stop() }
     }
 
-    LaunchedEffect(wakeListeningActive) {
-        if (wakeListeningActive) {
-            // Brief settle delay after closing AccessAI mode so Stop doesn't immediately re-trigger.
-            delay(500)
+    LaunchedEffect(wakeListeningActive, speaking) {
+        if (wakeListeningActive && !speaking) {
+            // Wait for any closing TTS announcement to settle so wake listening never triggers on its own chime.
+            delay(1500)
             wakePhraseController.start()
         } else {
             wakePhraseController.stop()
@@ -211,12 +224,20 @@ private fun AccessPayRoot(
 
     BackHandler(enabled = sheetVisible || route != Route.HOME) {
         when {
-            showConsent -> showConsent = false
+            showConsent -> {
+                controller.stopSpeaking()
+                lastSheetClosedAtMs = SystemClock.uptimeMillis()
+                showConsent = false
+            }
             showStopped -> {
+                controller.stopSpeaking()
+                lastSheetClosedAtMs = SystemClock.uptimeMillis()
+                closedExplicitly = true
                 showStopped = false
                 tracker.clear()
             }
             enabled -> {
+                controller.stopSpeaking()
                 controller.disable()
                 showStopped = true
             }
@@ -265,13 +286,15 @@ private fun AccessPayRoot(
                     entryFocusRequester = entryFocusRequester,
                     showEntrySheet = !sheetVisible,
                     onTurnOnAccessAI = {
-                        if (consented) {
-                            turnOn()
-                            if (!controller.hasMicrophonePermission) {
-                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        if (SystemClock.uptimeMillis() - lastSheetClosedAtMs >= 400L) {
+                            if (consented) {
+                                turnOn()
+                                if (!controller.hasMicrophonePermission) {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            } else {
+                                showConsent = true
                             }
-                        } else {
-                            showConsent = true
                         }
                     },
                     onOpen = navigator::open,
@@ -296,7 +319,12 @@ private fun AccessPayRoot(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.45f)),
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() },
+                        onClick = {},
+                    ),
             )
             AccessAiSheetOverlay(
                 controller = controller,
@@ -315,10 +343,14 @@ private fun AccessPayRoot(
                     }
                 },
                 onDeclineConsent = {
+                    controller.stopSpeaking()
+                    lastSheetClosedAtMs = SystemClock.uptimeMillis()
                     showConsent = false
                 },
                 onStop = {
+                    controller.stopSpeaking()
                     if (showConsent) {
+                        lastSheetClosedAtMs = SystemClock.uptimeMillis()
                         showConsent = false
                     } else {
                         controller.disable()
@@ -333,6 +365,8 @@ private fun AccessPayRoot(
                     }
                 },
                 onCloseStopped = {
+                    controller.stopSpeaking()
+                    lastSheetClosedAtMs = SystemClock.uptimeMillis()
                     closedExplicitly = true
                     if (enabled) controller.disable()
                     showStopped = false

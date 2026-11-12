@@ -124,6 +124,8 @@ fun AccessAiSheetOverlay(
     var consecutiveMisses by rememberSaveable { mutableIntStateOf(0) }
     var userDismissedAnswer by rememberSaveable { mutableStateOf(false) }
     var userPausedMic by rememberSaveable { mutableStateOf(false) }
+    var speechErrorActive by rememberSaveable { mutableStateOf(false) }
+    var voiceUnavailableNote by rememberSaveable { mutableStateOf<String?>(null) }
     var lastAutoListenedToken by remember { mutableStateOf<String?>(null) }
 
     val isVoiceAvailable = controller.isVoiceAvailable
@@ -136,14 +138,12 @@ fun AccessAiSheetOverlay(
         transcript.lastOrNull { it.speaker == Speaker.ACCESSAI }?.text.orEmpty()
     }
 
-    // Track when a new response arrives so ANSWER / SUCCESS / FAILURE / NOT_UNDERSTOOD / OFFLINE show properly.
-    LaunchedEffect(dialogState, outcome, lastAiText) {
-        if (dialogState is DialogState.Interpreting || dialogState is DialogState.Executing) {
-            userDismissedAnswer = false
-        }
-    }
-
     val announcementLower = lastAnnouncement?.display.orEmpty().lowercase()
+    val isLifecycleAnnouncement =
+        announcementLower.contains("accessai accessibility mode is on") ||
+            announcementLower.contains("accessai accessibility mode is off") ||
+            announcementLower.contains("accessai is stopped") ||
+            announcementLower.contains("accessai is paused")
     val isOfflineAnnouncement = announcementLower.contains("internet") ||
         announcementLower.contains("connection") ||
         announcementLower.contains("couldn't reach") ||
@@ -153,6 +153,67 @@ fun AccessAiSheetOverlay(
         announcementLower.contains("try:") ||
         announcementLower.contains("not sure") ||
         announcementLower.contains("couldn't find")
+    val isVoiceUnavailableAnnouncement = announcementLower.contains("voice input isn't working") ||
+        announcementLower.contains("voice input isn't available") ||
+        announcementLower.contains("voice input is busy")
+    val isMicOffAnnouncement = announcementLower.contains("microphone permission is off")
+
+    // Reset transient session UI whenever AccessAI starts a fresh enabled session.
+    var prevEnabled by remember { mutableStateOf(false) }
+    LaunchedEffect(enabled) {
+        if (enabled && !prevEnabled) {
+            typeInsteadOpen = false
+            typedRequest = ""
+            consecutiveMisses = 0
+            userDismissedAnswer = true
+            userPausedMic = false
+            speechErrorActive = false
+            voiceUnavailableNote = null
+            lastAutoListenedToken = null
+        }
+        prevEnabled = enabled
+    }
+
+    // Track speech/NLU errors (including when SpeechRecognizer fails before adding a user transcript).
+    var prevListeningState by remember { mutableStateOf<ListeningState>(ListeningState.Idle) }
+    LaunchedEffect(lastAnnouncement, dialogState, listeningState) {
+        if (dialogState is DialogState.Interpreting || dialogState is DialogState.Executing) {
+            userDismissedAnswer = false
+            speechErrorActive = false
+            voiceUnavailableNote = null
+        }
+        if (listeningState is ListeningState.Listening) {
+            speechErrorActive = false
+            voiceUnavailableNote = null
+        } else {
+            val endedListening = prevListeningState is ListeningState.Listening &&
+                listeningState is ListeningState.Idle
+            val shouldSurfaceError = endedListening && !userPausedMic && !typeInsteadOpen
+            when {
+                isVoiceUnavailableAnnouncement && (shouldSurfaceError || !isLifecycleAnnouncement) -> {
+                    if (!userPausedMic) {
+                        speechErrorActive = false
+                        voiceUnavailableNote = lastAnnouncement?.display
+                        typeInsteadOpen = true
+                        userPausedMic = true
+                    }
+                }
+                isOfflineAnnouncement && !userDismissedAnswer -> {
+                    speechErrorActive = true
+                    voiceUnavailableNote = null
+                }
+                isNotUnderstoodAnnouncement && (!userDismissedAnswer || shouldSurfaceError) -> {
+                    speechErrorActive = true
+                    voiceUnavailableNote = null
+                }
+                !isLifecycleAnnouncement && !isMicOffAnnouncement && lastAnnouncement != null -> {
+                    speechErrorActive = false
+                    voiceUnavailableNote = null
+                }
+            }
+        }
+        prevListeningState = listeningState
+    }
 
     // Determine which of the 12 spec states to display
     val uiState: SheetUiState = when {
@@ -168,9 +229,18 @@ fun AccessAiSheetOverlay(
         !userDismissedAnswer && outcome is AccessAiActionOutcome.TransferFailure -> SheetUiState.FAILURE
         !userDismissedAnswer && (outcome is AccessAiActionOutcome.Offline || (!isOnline && lastUserText.isNotBlank())) -> SheetUiState.OFFLINE
         !userDismissedAnswer && (outcome is AccessAiActionOutcome.Balance || outcome is AccessAiActionOutcome.History) -> SheetUiState.ANSWER
+        speechErrorActive && isOfflineAnnouncement -> SheetUiState.OFFLINE
+        speechErrorActive && isNotUnderstoodAnnouncement -> SheetUiState.NOT_UNDERSTOOD
         !userDismissedAnswer && isOfflineAnnouncement && lastUserText.isNotBlank() -> SheetUiState.OFFLINE
         !userDismissedAnswer && isNotUnderstoodAnnouncement && lastUserText.isNotBlank() -> SheetUiState.NOT_UNDERSTOOD
-        !userDismissedAnswer && lastAiText.isNotBlank() && lastUserText.isNotBlank() -> SheetUiState.ANSWER
+        !userDismissedAnswer &&
+            !isLifecycleAnnouncement &&
+            !isVoiceUnavailableAnnouncement &&
+            !isNotUnderstoodAnnouncement &&
+            !isOfflineAnnouncement &&
+            !isMicOffAnnouncement &&
+            lastAiText.isNotBlank() &&
+            lastUserText.isNotBlank() -> SheetUiState.ANSWER
         (!hasMicPermission || listeningState is ListeningState.Unavailable) && !typeInsteadOpen -> SheetUiState.MIC_DENIED
         else -> SheetUiState.LISTENING
     }
@@ -219,15 +289,15 @@ fun AccessAiSheetOverlay(
         SheetUiState.CONFIRMATION -> "confirm:${(dialogState as? DialogState.AwaitingConfirmation)?.expiresAt}"
         else -> null
     }
-    LaunchedEffect(enabled, uiState, speaking, hasMicPermission, isVoiceAvailable, typeInsteadOpen, userPausedMic, autoListenToken) {
-        if (!enabled || !hasMicPermission || !isVoiceAvailable || typeInsteadOpen || userPausedMic) return@LaunchedEffect
+    LaunchedEffect(enabled, uiState, speaking, hasMicPermission, isVoiceAvailable, typeInsteadOpen, userPausedMic, voiceUnavailableNote, autoListenToken) {
+        if (!enabled || !hasMicPermission || !isVoiceAvailable || typeInsteadOpen || userPausedMic || voiceUnavailableNote != null) return@LaunchedEffect
         val token = autoListenToken ?: run {
             lastAutoListenedToken = null
             return@LaunchedEffect
         }
         if (!speaking && listeningState is ListeningState.Idle && lastAutoListenedToken != token) {
-            delay(400)
-            if (!speaking && listeningState is ListeningState.Idle && !userPausedMic && !typeInsteadOpen) {
+            delay(450)
+            if (!speaking && listeningState is ListeningState.Idle && !userPausedMic && !typeInsteadOpen && voiceUnavailableNote == null) {
                 lastAutoListenedToken = token
                 controller.startListening()
             }
@@ -268,7 +338,9 @@ fun AccessAiSheetOverlay(
                         .defaultMinSize(minWidth = Size.minTarget, minHeight = 48.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .clickable {
+                            controller.stopSpeaking()
                             typeInsteadOpen = false
+                            speechErrorActive = false
                             onStop()
                         }
                         .semantics {
@@ -296,8 +368,12 @@ fun AccessAiSheetOverlay(
         val submitTyped: () -> Unit = {
             val text = typedRequest.trim()
             if (text.isNotEmpty()) {
+                controller.stopSpeaking()
                 typedRequest = ""
                 typeInsteadOpen = false
+                userPausedMic = false
+                speechErrorActive = false
+                voiceUnavailableNote = null
                 userDismissedAnswer = false
                 tracker.recordOutcome(null)
                 controller.submitText(text)
@@ -310,9 +386,14 @@ fun AccessAiSheetOverlay(
                 details = pendingTransfer,
                 headingFocusRequester = headingFocusRequester,
                 onStop = onStop,
-                onConfirm = { controller.confirm() },
+                onConfirm = {
+                    controller.stopSpeaking()
+                    controller.confirm()
+                },
                 onCancel = {
+                    controller.stopSpeaking()
                     tracker.clear()
+                    speechErrorActive = false
                     userDismissedAnswer = true
                     controller.cancel()
                 },
@@ -337,12 +418,16 @@ fun AccessAiSheetOverlay(
                         listeningState = listeningState,
                         lastUserText = lastUserText,
                         typeInsteadOpen = typeInsteadOpen,
+                        voiceUnavailableNote = voiceUnavailableNote,
                         typedRequest = typedRequest,
                         onTypedChange = { typedRequest = it },
                         onSendTyped = submitTyped,
                         headingFocusRequester = headingFocusRequester,
                         onStop = onStop,
                         onToggleMic = {
+                            controller.stopSpeaking()
+                            speechErrorActive = false
+                            voiceUnavailableNote = null
                             if (!hasMicPermission) {
                                 onRequestMicPermission()
                             } else if (listeningState is ListeningState.Listening) {
@@ -355,11 +440,31 @@ fun AccessAiSheetOverlay(
                             }
                         },
                         onHelp = {
+                            controller.stopSpeaking()
+                            speechErrorActive = false
+                            voiceUnavailableNote = null
                             userDismissedAnswer = false
                             tracker.recordOutcome(null)
                             controller.help()
                         },
-                        onToggleType = { typeInsteadOpen = !typeInsteadOpen },
+                        onToggleType = {
+                            controller.stopSpeaking()
+                            speechErrorActive = false
+                            if (!typeInsteadOpen) {
+                                userPausedMic = true
+                                if (listeningState is ListeningState.Listening) {
+                                    controller.cancelListening()
+                                }
+                                typeInsteadOpen = true
+                            } else {
+                                typeInsteadOpen = false
+                                voiceUnavailableNote = null
+                                userPausedMic = false
+                                if (hasMicPermission && isVoiceAvailable && listeningState is ListeningState.Idle) {
+                                    controller.startListening()
+                                }
+                            }
+                        },
                     )
 
                     SheetUiState.THINKING -> ThinkingBody(
@@ -367,7 +472,9 @@ fun AccessAiSheetOverlay(
                         headingFocusRequester = headingFocusRequester,
                         onStop = onStop,
                         onCancel = {
+                            controller.stopSpeaking()
                             tracker.clear()
+                            speechErrorActive = false
                             userDismissedAnswer = true
                             controller.cancel()
                         },
@@ -379,11 +486,23 @@ fun AccessAiSheetOverlay(
                         fallbackAnswer = lastAnnouncement?.display.orEmpty().ifBlank { lastAiText },
                         headingFocusRequester = headingFocusRequester,
                         onStop = onStop,
-                        onRepeat = { controller.repeat() },
-                        onNext = { controller.next() },
-                        onPrevious = { controller.previous() },
+                        onRepeat = {
+                            controller.stopSpeaking()
+                            controller.repeat()
+                        },
+                        onNext = {
+                            controller.stopSpeaking()
+                            controller.next()
+                        },
+                        onPrevious = {
+                            controller.stopSpeaking()
+                            controller.previous()
+                        },
                         onAskSomethingElse = {
+                            controller.stopSpeaking()
                             userPausedMic = false
+                            speechErrorActive = false
+                            voiceUnavailableNote = null
                             userDismissedAnswer = true
                             tracker.recordOutcome(null)
                             if (hasMicPermission && isVoiceAvailable) {
@@ -400,16 +519,25 @@ fun AccessAiSheetOverlay(
                         headingFocusRequester = headingFocusRequester,
                         onStop = onStop,
                         onChoose = { index ->
+                            controller.stopSpeaking()
+                            speechErrorActive = false
                             userDismissedAnswer = false
                             controller.choose(index)
                         },
                         onSubmitText = { text ->
+                            controller.stopSpeaking()
+                            speechErrorActive = false
                             userDismissedAnswer = false
                             controller.submitText(text)
                         },
-                        onRepeat = { controller.repeat() },
+                        onRepeat = {
+                            controller.stopSpeaking()
+                            controller.repeat()
+                        },
                         onCancel = {
+                            controller.stopSpeaking()
                             tracker.clear()
+                            speechErrorActive = false
                             userDismissedAnswer = true
                             controller.cancel()
                         },
@@ -468,12 +596,17 @@ fun AccessAiSheetOverlay(
                         headingFocusRequester = headingFocusRequester,
                         onStop = onStop,
                         onTryAgain = {
+                            controller.stopSpeaking()
                             userPausedMic = false
+                            speechErrorActive = false
+                            voiceUnavailableNote = null
                             tracker.clear()
                             userDismissedAnswer = true
                             if (hasMicPermission && isVoiceAvailable) controller.startListening()
                         },
                         onUseWithoutVoice = {
+                            controller.stopSpeaking()
+                            speechErrorActive = false
                             tracker.clear()
                             onCloseStopped()
                         },
@@ -484,7 +617,10 @@ fun AccessAiSheetOverlay(
                         headingFocusRequester = headingFocusRequester,
                         onStop = onStop,
                         onTryAgain = {
+                            controller.stopSpeaking()
                             userPausedMic = false
+                            speechErrorActive = false
+                            voiceUnavailableNote = null
                             userDismissedAnswer = true
                             tracker.recordOutcome(null)
                             if (hasMicPermission && isVoiceAvailable) {
@@ -494,11 +630,17 @@ fun AccessAiSheetOverlay(
                             }
                         },
                         onTypeInstead = {
+                            controller.stopSpeaking()
+                            userPausedMic = true
+                            speechErrorActive = false
                             userDismissedAnswer = true
                             tracker.recordOutcome(null)
                             typeInsteadOpen = true
                         },
                         onHelp = {
+                            controller.stopSpeaking()
+                            speechErrorActive = false
+                            voiceUnavailableNote = null
                             userDismissedAnswer = false
                             tracker.recordOutcome(null)
                             controller.help()
@@ -626,6 +768,7 @@ private fun ListeningBody(
     listeningState: ListeningState,
     lastUserText: String,
     typeInsteadOpen: Boolean,
+    voiceUnavailableNote: String?,
     typedRequest: String,
     onTypedChange: (String) -> Unit,
     onSendTyped: () -> Unit,
@@ -639,46 +782,40 @@ private fun ListeningBody(
     val isListening = listeningState is ListeningState.Listening
     val partial = (listeningState as? ListeningState.Listening)?.partial.orEmpty()
     val micState = if (isListening) MicUiState.LISTENING else MicUiState.PAUSED
+    val textFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(typeInsteadOpen) {
+        if (typeInsteadOpen) {
+            delay(80)
+            runCatching { textFocusRequester.requestFocus() }
+        }
+    }
 
     SheetHeading(
-        text = if (isListening) "Listening" else "Paused",
+        text = when {
+            typeInsteadOpen -> "Type your request"
+            isListening -> "Listening"
+            else -> "Paused"
+        },
         focusRequester = headingFocusRequester,
         onStop = onStop,
     )
 
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        MicButton(state = micState, onClick = onToggleMic)
-        Text(
-            text = if (isListening) "Listening" else "Paused",
-            style = AccessAiTypography.label(t),
-            color = t.onSurface,
-        )
-        Text(
-            text = if (isListening) "Tap the microphone to pause." else "Tap the microphone to listen.",
-            style = AccessAiTypography.body(t),
-            color = t.mutedText,
-            textAlign = TextAlign.Center,
-        )
-    }
-
-    val transcriptText = partial.ifBlank { lastUserText }
-    if (transcriptText.isNotBlank()) {
-        TranscriptView(
-            label = "You said",
-            text = transcriptText,
-            isFinal = partial.isBlank(),
-        )
-    }
-
     if (typeInsteadOpen) {
+        if (!voiceUnavailableNote.isNullOrBlank()) {
+            Box(modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+                StatusBanner(
+                    kind = BannerKind.WARNING,
+                    label = "Voice unavailable",
+                    text = voiceUnavailableNote,
+                )
+            }
+        }
         RequestTextField(
             value = typedRequest,
             onValueChange = onTypedChange,
             onSend = onSendTyped,
+            focusRequester = textFocusRequester,
         )
         ActionButton(
             label = "Send",
@@ -687,10 +824,42 @@ private fun ListeningBody(
             enabled = typedRequest.isNotBlank(),
             onClick = onSendTyped,
         )
+    } else {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            MicButton(state = micState, onClick = onToggleMic)
+            Text(
+                text = if (isListening) "Listening" else "Paused",
+                style = AccessAiTypography.label(t),
+                color = t.onSurface,
+            )
+            Text(
+                text = if (isListening) "Tap the microphone to pause." else "Tap the microphone to listen.",
+                style = AccessAiTypography.body(t),
+                color = t.mutedText,
+                textAlign = TextAlign.Center,
+            )
+        }
+
+        val transcriptText = partial.ifBlank { lastUserText }
+        if (transcriptText.isNotBlank()) {
+            TranscriptView(
+                label = "You said",
+                text = transcriptText,
+                isFinal = partial.isBlank(),
+            )
+        }
     }
 
     Text(
-        text = "Say “help” to hear what I can do.",
+        text = if (typeInsteadOpen) {
+            "Try: “What’s my balance?” or “Send money”."
+        } else {
+            "Say “help” to hear what I can do."
+        },
         style = AccessAiTypography.body(t),
         color = t.mutedText,
     )
@@ -704,9 +873,9 @@ private fun ListeningBody(
             onClick = onHelp,
         )
         ActionButton(
-            label = if (typeInsteadOpen) "Hide keyboard" else "Type instead",
+            label = if (typeInsteadOpen) "Use voice instead" else "Type instead",
             variant = ActionVariant.SECONDARY,
-            icon = ActionIcon.KEYBOARD,
+            icon = if (typeInsteadOpen) ActionIcon.MIC else ActionIcon.KEYBOARD,
             onClick = onToggleType,
         )
     }
@@ -1442,8 +1611,14 @@ private fun RequestTextField(
     onValueChange: (String) -> Unit,
     onSend: () -> Unit,
     placeholder: String = "For example: What’s my balance?",
+    focusRequester: FocusRequester? = null,
 ) {
     val t = LocalAccessAi.current
+    val baseModifier = if (focusRequester != null) {
+        Modifier.focusRequester(focusRequester)
+    } else {
+        Modifier
+    }
     OutlinedTextField(
         value = value,
         onValueChange = { onValueChange(it.take(200)) },
@@ -1464,7 +1639,7 @@ private fun RequestTextField(
             focusedLabelColor = t.primary,
             unfocusedLabelColor = t.mutedText,
         ),
-        modifier = Modifier
+        modifier = baseModifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = Size.button)
             .semantics {

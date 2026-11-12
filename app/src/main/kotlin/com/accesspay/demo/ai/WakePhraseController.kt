@@ -16,12 +16,14 @@ import android.speech.SpeechRecognizer
 class WakePhraseController(
     context: Context,
     private val onWakeDetected: () -> Unit,
+    private val onUnavailable: () -> Unit = {},
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var active = false
     private var triggered = false
+    private var consecutiveHardErrors = 0
 
     private val restartTask = Runnable {
         if (active && !triggered) startCycle()
@@ -29,9 +31,13 @@ class WakePhraseController(
 
     fun start() {
         if (active) return
-        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) return
+        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+            onUnavailable()
+            return
+        }
         active = true
         triggered = false
+        consecutiveHardErrors = 0
         mainHandler.post { startCycle() }
     }
 
@@ -82,7 +88,9 @@ class WakePhraseController(
     }
 
     private inner class WakeListener : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) = Unit
+        override fun onReadyForSpeech(params: Bundle?) {
+            consecutiveHardErrors = 0
+        }
         override fun onBeginningOfSpeech() = Unit
         override fun onRmsChanged(rmsdB: Float) = Unit
         override fun onBufferReceived(buffer: ByteArray?) = Unit
@@ -92,16 +100,31 @@ class WakePhraseController(
         override fun onPartialResults(partialResults: Bundle?) = checkBundle(partialResults)
 
         override fun onResults(results: Bundle?) {
+            consecutiveHardErrors = 0
             checkBundle(results)
-            if (active && !triggered) scheduleRestart(700L)
+            if (active && !triggered) scheduleRestart(1500L)
         }
 
         override fun onError(error: Int) {
             if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                 stop()
+                mainHandler.post { onUnavailable() }
                 return
             }
-            val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1500L else 900L
+            val isNoSpeech = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+            if (isNoSpeech) {
+                consecutiveHardErrors = 0
+                scheduleRestart(2000L)
+                return
+            }
+            consecutiveHardErrors += 1
+            if (consecutiveHardErrors >= 4) {
+                stop()
+                mainHandler.post { onUnavailable() }
+                return
+            }
+            val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 2500L else 2000L
             scheduleRestart(delay)
         }
     }
